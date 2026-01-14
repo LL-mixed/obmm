@@ -231,6 +231,9 @@ int vendor_adapt_export(struct obmm_mem_desc *desc, const void **vendor_info,
     struct ub_bus_ctl_node node;
     int ret;
 
+    /* Initialize output parameter to ensure safe cleanup on error */
+    *vendor_info = NULL;
+
     if (memcmp(desc->deid, g_invalid_eid, sizeof(desc->deid)) == 0) {
         pr_err("zero-type eid is not allowed.\n");
         return EINVAL;
@@ -250,7 +253,7 @@ int vendor_adapt_export(struct obmm_mem_desc *desc, const void **vendor_info,
 
 void free_vendor_info(void *vendor_info)
 {
-    free(vendor_info);
+    free(vendor_info);  /* free(NULL) is safe per C standard */
 }
 
 int vendor_fixup_import_cmd(struct obmm_cmd_import *cmd)

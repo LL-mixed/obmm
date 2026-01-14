@@ -34,22 +34,44 @@
 
 #define NUMA_NO_NODE (-1)
 #define OBMM_DEV_PATH "/dev/obmm"
+#define OBMM_MAX_PRIV_LEN 512
+
+/* Shared state for file descriptor management */
+static struct {
+    int fd;
+    pthread_mutex_t lock;
+} g_obmm_dev = {
+    .fd = -1,
+    .lock = PTHREAD_MUTEX_INITIALIZER
+};
 
 static int obmm_dev_get_fd(void)
 {
-    static int obmm_dev_fd = -1;
-    static pthread_mutex_t obmm_dev_fd_lock = PTHREAD_MUTEX_INITIALIZER;
     int errsv = 0;
 
-    pthread_mutex_lock(&obmm_dev_fd_lock);
-    if (obmm_dev_fd < 0) {
-        obmm_dev_fd = open(OBMM_DEV_PATH, O_RDWR);
-        if (obmm_dev_fd < 0)
+    pthread_mutex_lock(&g_obmm_dev.lock);
+    if (g_obmm_dev.fd < 0) {
+        g_obmm_dev.fd = open(OBMM_DEV_PATH, O_RDWR);
+        if (g_obmm_dev.fd < 0)
             errsv = errno;
     }
-    pthread_mutex_unlock(&obmm_dev_fd_lock);
+    pthread_mutex_unlock(&g_obmm_dev.lock);
     errno = errsv;
-    return obmm_dev_fd;
+    return g_obmm_dev.fd;
+}
+
+/* Optional cleanup function to close the file descriptor.
+ * Can be called by applications that want to explicitly release resources.
+ * After calling this function, subsequent libobmm calls will reopen the fd.
+ */
+__attribute__((visibility("default"))) void obmm_cleanup(void)
+{
+    pthread_mutex_lock(&g_obmm_dev.lock);
+    if (g_obmm_dev.fd >= 0) {
+        close(g_obmm_dev.fd);
+        g_obmm_dev.fd = -1;
+    }
+    pthread_mutex_unlock(&g_obmm_dev.lock);
 }
 
 __attribute__((visibility("default"))) int obmm_query_memid_by_pa(unsigned long pa, mem_id *id, unsigned long *offset)
@@ -100,7 +122,7 @@ __attribute__((visibility("default"))) mem_id obmm_export_useraddr(int pid, void
                 unsigned long flags, struct obmm_mem_desc *desc)
 {
     struct obmm_cmd_export_pid cmd_export_pid = {0};
-    int fd, ret;
+    int fd, ret, errsv;
 
     if (desc == NULL) {
         errno = EINVAL;
@@ -110,6 +132,11 @@ __attribute__((visibility("default"))) mem_id obmm_export_useraddr(int pid, void
     fd = obmm_dev_get_fd();
     if (fd < 0)
         return OBMM_INVALID_MEMID;
+
+    if (desc->priv_len > OBMM_MAX_PRIV_LEN) {
+        errno = EINVAL;
+        return OBMM_INVALID_MEMID;
+    }
 
     cmd_export_pid.va = va;
     cmd_export_pid.length = length;
@@ -123,10 +150,13 @@ __attribute__((visibility("default"))) mem_id obmm_export_useraddr(int pid, void
                   &cmd_export_pid.pxm_numa);
     if (ret) {
         errno = ret;
+        free_vendor_info((void *)cmd_export_pid.vendor_info);
         return OBMM_INVALID_MEMID;
     }
     ret = ioctl(fd, OBMM_CMD_EXPORT_PID, &cmd_export_pid);
+    errsv = errno;
     free_vendor_info((void *)cmd_export_pid.vendor_info);
+    errno = errsv;
     if (ret < 0)
         return OBMM_INVALID_MEMID;
 
@@ -155,6 +185,11 @@ __attribute__((visibility("default"))) mem_id obmm_export(const size_t length[OB
     if (fd < 0)
         return OBMM_INVALID_MEMID;
 
+    if (desc->priv_len > OBMM_MAX_PRIV_LEN) {
+        errno = EINVAL;
+        return OBMM_INVALID_MEMID;
+    }
+
     memset(&cmd_export, 0, sizeof(struct obmm_cmd_export));
     memcpy(cmd_export.size, length, sizeof(size_t) * OBMM_MAX_LOCAL_NUMA_NODES);
     cmd_export.length = OBMM_MAX_LOCAL_NUMA_NODES;
@@ -166,6 +201,7 @@ __attribute__((visibility("default"))) mem_id obmm_export(const size_t length[OB
     ret = vendor_adapt_export(desc, &cmd_export.vendor_info, &cmd_export.vendor_len, &cmd_export.pxm_numa);
     if (ret) {
         errno = ret;
+        free_vendor_info((void *)cmd_export.vendor_info);
         return OBMM_INVALID_MEMID;
     }
     ret = ioctl(fd, OBMM_CMD_EXPORT, &cmd_export);
@@ -183,16 +219,24 @@ __attribute__((visibility("default"))) mem_id obmm_export(const size_t length[OB
     desc->scna = 0;
     desc->dcna = 0;
     desc->length = 0;
-    for (i = 0; i < OBMM_MAX_LOCAL_NUMA_NODES; i++)
+    for (i = 0; i < OBMM_MAX_LOCAL_NUMA_NODES; i++) {
+        if (length[i] > UINT64_MAX - desc->length) {
+            errno = EOVERFLOW;
+            return OBMM_INVALID_MEMID;
+        }
         desc->length += length[i];
+    }
 
     return memid;
 }
 
-static void fill_import_cmd_info(const struct obmm_mem_desc *desc,
+static int fill_import_cmd_info(const struct obmm_mem_desc *desc,
                  struct obmm_cmd_import *cmd_import,
                  unsigned long flags, int base_dist)
 {
+    if (desc->priv_len > OBMM_MAX_PRIV_LEN)
+        return EINVAL;
+
     memset(cmd_import, 0, sizeof(struct obmm_cmd_import));
     cmd_import->addr = desc->addr;
     cmd_import->length = desc->length;
@@ -205,6 +249,8 @@ static void fill_import_cmd_info(const struct obmm_mem_desc *desc,
     cmd_import->base_dist = base_dist;
     memcpy(cmd_import->deid, desc->deid, sizeof(cmd_import->deid));
     memcpy(cmd_import->seid, desc->seid, sizeof(cmd_import->seid));
+
+    return 0;
 }
 
 __attribute__((visibility("default"))) mem_id obmm_import(const struct obmm_mem_desc *desc, unsigned long flags,
@@ -225,7 +271,11 @@ __attribute__((visibility("default"))) mem_id obmm_import(const struct obmm_mem_
         return OBMM_INVALID_MEMID;
     }
 
-    fill_import_cmd_info(desc, &cmd_import, flags, base_dist);
+    ret = fill_import_cmd_info(desc, &cmd_import, flags, base_dist);
+    if (ret) {
+        errno = ret;
+        return OBMM_INVALID_MEMID;
+    }
 
     cmd_import.mem_id = 0;
     if (numa != NULL)
@@ -336,6 +386,11 @@ __attribute__((visibility("default"))) int obmm_preimport(struct obmm_preimport_
         return -1;
     }
 
+    if (preimport_info->priv_len > OBMM_MAX_PRIV_LEN) {
+        errno = EINVAL;
+        return -1;
+    }
+
     fd = obmm_dev_get_fd();
     if (fd < 0)
         return fd;
@@ -374,6 +429,11 @@ __attribute__((visibility("default"))) int obmm_unpreimport(const struct obmm_pr
     int fd;
 
     if (preimport_info == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    if (preimport_info->priv_len > OBMM_MAX_PRIV_LEN) {
         errno = EINVAL;
         return -1;
     }

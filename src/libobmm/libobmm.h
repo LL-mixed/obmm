@@ -60,6 +60,7 @@ struct obmm_preimport_info {
 
 mem_id obmm_export(const size_t length[OBMM_MAX_LOCAL_NUMA_NODES], unsigned long flags, struct obmm_mem_desc *desc);
 int obmm_unexport(mem_id id, unsigned long flags);
+void obmm_cleanup(void);
 
 
 int obmm_preimport(struct obmm_preimport_info *preimport_info, unsigned long flags);
